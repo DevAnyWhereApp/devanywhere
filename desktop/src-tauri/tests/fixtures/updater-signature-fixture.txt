@@ -1,0 +1,4 @@
+DevAnyWhere Desktop host-update signature fixture (0.1.0, OSS key).
+If this file changes, the signature below must be regenerated with the OSS updater signing key:
+  TAURI_SIGNING_PRIVATE_KEY_PATH=<oss-updater.key> TAURI_SIGNING_PRIVATE_KEY_PASSWORD=<password> cargo tauri signer sign desktop/src-tauri/tests/fixtures/updater-signature-fixture.txt
+The OSS private key lives in the operator key vault (never committed); the matching public key is injected into the OSS build tree at build time via CI secrets/variables.

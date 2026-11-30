@@ -1,0 +1,505 @@
+# oss-release — OSS channel build chain (GitHub-hosted CI -> GitHub Releases draft).
+#
+# Design (BOUNDARY.md §3/§4, docs/oss-install-and-update.md):
+#   - tag-triggered (`v2.1.<n>-<suffix>` release-train form) three-platform build;
+#     workflow_dispatch builds the same artifacts WITHOUT creating a release (dry run).
+#   - Draft-first delivery: legs upload artifacts, the publish job composes
+#     SHA256SUMS + latest.json and creates a DRAFT release. Making it visible is a
+#     human decision — `releases/latest/download/latest.json` (the updater endpoint)
+#     only serves published (non-draft) releases, so flipping visibility is what
+#     actually ships the update.
+#   - Signing separation (BOUNDARY.md §4), enforced by this file:
+#       * OS code-signing face: no commercial identity anywhere. The build passes
+#         no signingIdentity and no APPLE_CERTIFICATE env, so macOS bundles get no
+#         codesign (tauri-bundler keychain(None) -> no signing) and Windows has no
+#         cert. This is a property of the OSS channel, not an accident.
+#       * Updater-artifact face: signed at build time with the OSS channel's own
+#         minisign key pair via TAURI_SIGNING_PRIVATE_KEY. The two faces are
+#         unrelated keys; the commercial signing material never appears here.
+#   - Deliberately NOT ported from the private fleet pipeline (rewrite, not copy):
+#     hub pre-signing delivery (replaced by upload-artifact + gh release), machine
+#     resilience patches (fleet runner labels, cargo mirror PATH fixes, win /c/cargo
+#     PATH copy, mac global tauri fallback, manual AppImage last mile), private npm
+#     registry + mirror setup (hosted runners use the default npm registry).
+#
+# NOTE on the build command: we deliberately do NOT pass `--no-sign`. On the Tauri
+# v2 CLI that flag skips BOTH faces — crates/tauri-cli/src/bundle.rs (branch 2.11):
+#   if settings.no_sign() { log::warn!("Updater signing is skipped due to --no-sign
+#   flag."); return Ok(()); }
+# i.e. it would suppress the OSS minisign signatures we DO want at build time.
+# The private fleet used --no-sign because its hub signed post-build; that
+# facility is gone here, so the flags differ on purpose.
+
+name: oss-release
+
+on:
+  push:
+    tags:
+      - 'v2.1.*-*' # release train: v2.1.<n>-<suffix>, e.g. v2.1.0-rc1
+  workflow_dispatch: # dry run: build artifacts only; publish job runs on tag refs only
+
+concurrency:
+  group: oss-release-${{ github.ref }}
+  # Release builds are never cancelled mid-flight; re-runs of the same ref queue up.
+  cancel-in-progress: false
+
+# Least privilege at the workflow level; the publish job alone escalates.
+permissions:
+  contents: read
+
+env:
+  # OSS updater endpoint, injected into the config overlay at build time. Serves
+  # the newest PUBLISHED release's latest.json (drafts are invisible to it).
+  OSS_UPDATER_ENDPOINT: https://github.com/DevAnyWhereApp/devanywhere/releases/latest/download/latest.json
+
+jobs:
+  # ---------------------------------------------------------------- gate ----
+  # Cheap gate before burning ~20min/hosted-leg of compute: version-train
+  # consistency, updater signing material, and the config placeholder face.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, verified 2026-11-29 via `gh api repos/actions/checkout/commits/v7`
+        with:
+          persist-credentials: false
+
+      - name: Setup Node (pinned via desktop/.nvmrc — same carrier as runtime-profile targetRuntime)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7, verified 2026-11-29 via `gh api repos/actions/setup-node/commits/v7`
+        with:
+          node-version-file: desktop/.nvmrc
+
+      - name: Version gate (tag carrier + three repo carriers on the 2.1.x train)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+          const die = (m) => { console.error('VERSION_GATE_FAIL: ' + m); process.exit(1); };
+          const read = (p) => fs.readFileSync(p, 'utf8');
+          const isTag = process.env.REF_TYPE === 'tag';
+          const tag = process.env.TAG_NAME || '';
+          let carrier = null;
+          if (isTag) {
+            const m = /^v(2\.1\.\d+)-(.+)$/.exec(tag);
+            if (!m) die(`tag "${tag}" does not match the release-train form v2.1.<n>-<suffix>`);
+            carrier = m[1];
+          }
+          const manager = JSON.parse(read('desktop/manager/package.json')).version;
+          const conf = JSON.parse(read('desktop/src-tauri/tauri.conf.json')).version;
+          // Scope the version regex to the [package] section so a `version =`
+          // line prepended by any other section can never satisfy the gate.
+          const cargoPkg = read('desktop/src-tauri/Cargo.toml').split(/\r?\n(?=\[)/).find((s) => /^\[package\]/.test(s)) || '';
+          const cargoMatch = /^version\s*=\s*"([^"]+)"/m.exec(cargoPkg);
+          if (!cargoMatch) die('desktop/src-tauri/Cargo.toml [package] version not found');
+          const cargo = cargoMatch[1];
+          if (!(manager === conf && conf === cargo)) {
+            die(`repo version carriers disagree: manager=${manager} Cargo.toml=${cargo} tauri.conf.json=${conf}`);
+          }
+          if (!/^2\.1\.\d+$/.test(manager)) die(`version ${manager} is not on the 2.1.x train`);
+          if (carrier && carrier !== manager) {
+            die(`tag carrier ${carrier} != repo carriers ${manager} (manager/Cargo.toml/tauri.conf.json)`);
+          }
+          console.log(`VERSION_GATE_OK: tag=${tag || '(dispatch)'} version=${manager} carriers(manager/Cargo.toml/conf)=${manager}/${cargo}/${conf}`);
+          EOF
+
+      - name: Updater material preflight (loud failure with setup guidance)
+        # The OSS minisign key pair is generated at the channel flip window — this
+        # repo must exist first (`gh secret/variable set` need a home). Until then
+        # any real run stops HERE, loudly, instead of producing unsigned updater
+        # artifacts. First real-material run happens at the flip window.
+        env:
+          OSS_UPDATER_SIGNING_KEY: ${{ secrets.OSS_UPDATER_SIGNING_KEY }}
+          OSS_UPDATER_PUBKEY: ${{ vars.OSS_UPDATER_PUBKEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          miss=0
+          if [ -z "${OSS_UPDATER_SIGNING_KEY:-}" ]; then
+            echo "UPDATER_PREFLIGHT_FAIL: secret OSS_UPDATER_SIGNING_KEY is not set." >&2
+            echo "  Generate the OSS minisign key pair ('npx @tauri-apps/cli signer generate -w oss-updater.key')," >&2
+            echo "  then: gh secret set OSS_UPDATER_SIGNING_KEY < oss-updater.key" >&2
+            echo "  (If you encrypted it, also: gh secret set OSS_UPDATER_SIGNING_KEY_PASSWORD < passphrase-file)" >&2
+            miss=1
+          fi
+          if [ -z "${OSS_UPDATER_PUBKEY:-}" ]; then
+            echo "UPDATER_PREFLIGHT_FAIL: variable OSS_UPDATER_PUBKEY is not set." >&2
+            echo "  It must hold the public key matching the secret above (same key pair)." >&2
+            echo "  Set it with: gh variable set OSS_UPDATER_PUBKEY < oss-updater.key.pub" >&2
+            miss=1
+          fi
+          if [ "$miss" -ne 0 ]; then
+            echo "See docs/oss-install-and-update.md (update feed) and BOUNDARY.md §4 (signing separation)." >&2
+            exit 1
+          fi
+          echo "UPDATER_PREFLIGHT_OK: OSS updater signing material present (secret + pubkey variable)."
+
+      - name: Config hygiene gate (placeholder updater face, no signing identity, scrub)
+        shell: bash
+        run: node desktop/check-config.mjs
+
+  # --------------------------------------------------------------- build ----
+  # Three-hosted-leg build as a matrix. Static-job-vs-matrix ruling: the private
+  # fleet went static because dynamic-matrix fromJSON introspection broke twice
+  # there; hosted runners have no such fleet quirks and every per-leg difference
+  # here is a plain scalar (os, triple, bundles, node-dist shape, hasher), so one
+  # matrix entry set keeps fetch/build/collect logic written exactly once.
+  build:
+    needs: gate
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-latest is ARM64 (aligned with the source repo's mac-arm64 leg);
+          # single mac leg, arm64 only — same as the fleet leg table.
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            bundles: 'app,dmg'
+            node_dist_platform: darwin
+            node_dist_arch: arm64
+            node_dist_ext: tar.gz
+            hash_cmd: 'shasum -a 256'
+            # updater_platform = the tauri v2 updater lookup key `{os}-{arch}`
+            # (updater.rs: os ∈ {linux,darwin,windows}, arch ∈ {aarch64,x86_64,...}).
+            # It is ALSO the artifact-name suffix (oss-<updater_platform>), so the
+            # names stay same-shape as the latest.json platform keys.
+            updater_platform: darwin-aarch64
+          - os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+            bundles: 'deb,appimage'
+            node_dist_platform: linux
+            node_dist_arch: x64
+            node_dist_ext: tar.gz
+            hash_cmd: 'sha256sum'
+            updater_platform: linux-x86_64
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            bundles: 'nsis'
+            node_dist_platform: win
+            node_dist_arch: x64
+            node_dist_ext: zip
+            hash_cmd: 'sha256sum'
+            updater_platform: windows-x86_64
+    name: build (${{ matrix.updater_platform }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, verified 2026-11-29 via `gh api repos/actions/checkout/commits/v7`
+        with:
+          persist-credentials: false
+
+      - name: Setup Node (pinned via desktop/.nvmrc)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7, verified 2026-11-29 via `gh api repos/actions/setup-node/commits/v7`
+        with:
+          node-version-file: desktop/.nvmrc
+
+      - name: Tauri v2 Linux system dependencies (package names per the official Tauri v2 guide)
+        if: matrix.node_dist_platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Rust toolchain (1.97 — the floor desktop/src-tauri/Cargo.toml documents for Cargo.lock; move the two together)
+        shell: bash
+        run: |
+          rustup toolchain install 1.97 --profile minimal
+          rustup default 1.97
+          rustc --version
+
+      - name: Rust cache (public-repo hosted cache; per-triple key)
+        uses: SWatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, verified 2026-11-29 via `gh api repos/SWatinem/rust-cache/commits/v2`
+        with:
+          workspaces: desktop/src-tauri
+          key: ${{ matrix.triple }}
+
+      - name: Install tauri-cli (npm distribution — prebuilt binary, no global preinstalled dependency assumed)
+        shell: bash
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: Fetch bundled Node runtime (version single-sourced from desktop/manager/runtime-profile.json, sha256-verified)
+        env:
+          NODE_DIST_PLATFORM: ${{ matrix.node_dist_platform }}
+          NODE_DIST_ARCH: ${{ matrix.node_dist_arch }}
+          NODE_DIST_EXT: ${{ matrix.node_dist_ext }}
+          HASH_CMD: ${{ matrix.hash_cmd }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RTV="$(node -p "JSON.parse(require('fs').readFileSync('desktop/manager/runtime-profile.json','utf8')).targetRuntime.version")"
+          echo "Bundled Node runtime version: ${RTV}"
+          tmp="$(mktemp -d)"
+          archive="node-v${RTV}-${NODE_DIST_PLATFORM}-${NODE_DIST_ARCH}.${NODE_DIST_EXT}"
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
+            -o "${tmp}/${archive}" "https://nodejs.org/dist/v${RTV}/${archive}"
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 \
+            -o "${tmp}/SHASUMS256.txt" "https://nodejs.org/dist/v${RTV}/SHASUMS256.txt"
+          # `|| true` keeps the labeled RUNTIME_FETCH_FAIL branch below reachable:
+          # under pipefail a no-match grep would otherwise exit the script here,
+          # silently, before the diagnostic line runs.
+          want="$(grep " ${archive}\$" "${tmp}/SHASUMS256.txt" | awk '{print $1}' || true)"
+          got="$(${HASH_CMD} "${tmp}/${archive}" | awk '{print $1}')"
+          if [ -z "$want" ]; then
+            echo "RUNTIME_FETCH_FAIL: no SHASUMS256.txt entry for ${archive}" >&2
+            exit 1
+          fi
+          if [ "$want" != "$got" ]; then
+            echo "RUNTIME_FETCH_FAIL: sha256 mismatch for ${archive}: want=${want} got=${got}" >&2
+            exit 1
+          fi
+          echo "RUNTIME_FETCH_OK: ${archive} sha256=${got}"
+          # Landing shape the host expects: runtime/bin/node(.exe) — see
+          # desktop/src-tauri/src/manager.rs node_candidates and runtime/README.md.
+          mkdir -p desktop/runtime/bin
+          ex="$(mktemp -d)"
+          if [ "${NODE_DIST_EXT}" = "zip" ]; then
+            # Windows archive: node.exe sits at the archive-root folder, no bin/ dir.
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q "${tmp}/${archive}" -d "$ex"
+            else
+              # Git Bash may lack unzip; Windows ships bsdtar which reads zip.
+              /c/Windows/System32/tar.exe -xf "${tmp}/${archive}" -C "$ex"
+            fi
+            cp "$ex/node-v${RTV}-${NODE_DIST_PLATFORM}-${NODE_DIST_ARCH}/node.exe" desktop/runtime/bin/node.exe
+          else
+            tar -xzf "${tmp}/${archive}" -C "$ex"
+            cp "$ex/node-v${RTV}-${NODE_DIST_PLATFORM}-${NODE_DIST_ARCH}/bin/node" desktop/runtime/bin/node
+            chmod +x desktop/runtime/bin/node
+          fi
+          readback="$(desktop/runtime/bin/node -p process.version)"
+          echo "Runtime readback: ${readback} (expect v${RTV})"
+          if [ "$readback" != "v${RTV}" ]; then
+            echo "RUNTIME_FETCH_FAIL: extracted runtime reports ${readback}, expected v${RTV}" >&2
+            exit 1
+          fi
+
+      - name: Generate updater config overlay (OSS endpoint + pubkey, build-time injection)
+        # The overlay merges over tauri.conf.json via `tauri build --config`; the
+        # repo copy stays placeholder-only (desktop/check-config.mjs enforces it).
+        env:
+          OSS_UPDATER_PUBKEY: ${{ vars.OSS_UPDATER_PUBKEY }}
+          OVERLAY_PATH: ${{ runner.temp }}/oss-updater-overlay.json
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+          const pubkey = (process.env.OSS_UPDATER_PUBKEY || '').trim();
+          if (!pubkey) {
+            console.error('UPDATER_OVERLAY_FAIL: vars.OSS_UPDATER_PUBKEY is empty — set it with `gh variable set OSS_UPDATER_PUBKEY < oss-updater.key.pub` (OSS channel key pair; see docs/oss-install-and-update.md)');
+            process.exit(1);
+          }
+          const overlay = {
+            plugins: {
+              updater: {
+                endpoints: [process.env.OSS_UPDATER_ENDPOINT],
+                pubkey,
+              },
+            },
+          };
+          fs.writeFileSync(process.env.OVERLAY_PATH, JSON.stringify(overlay, null, 2) + '\n');
+          JSON.parse(fs.readFileSync(process.env.OVERLAY_PATH, 'utf8')); // round-trip sanity
+          console.log('UPDATER_OVERLAY_OK: written to ' + process.env.OVERLAY_PATH);
+          EOF
+
+      - name: Build (updater artifacts signed with the OSS minisign key — see header note on why --no-sign is absent)
+        working-directory: desktop/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.OSS_UPDATER_SIGNING_KEY }}
+          # Optional: only needed if the OSS key was generated encrypted; empty is
+          # fine for a plaintext key. Never printed.
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.OSS_UPDATER_SIGNING_KEY_PASSWORD }}
+          TAURI_TARGET_TRIPLE: ${{ matrix.triple }}
+          TAURI_BUNDLES: ${{ matrix.bundles }}
+          OVERLAY_PATH: ${{ runner.temp }}/oss-updater-overlay.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          tauri build --target "$TAURI_TARGET_TRIPLE" --bundles "$TAURI_BUNDLES" --config "$OVERLAY_PATH"
+
+      - name: Assert artifacts (loud — every leg must carry a SIGNED updater artifact)
+        env:
+          TAURI_TARGET_TRIPLE: ${{ matrix.triple }}
+          UPDATER_PLATFORM: ${{ matrix.updater_platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="desktop/src-tauri/target/${TAURI_TARGET_TRIPLE}/release/bundle"
+          echo "== bundle tree (${UPDATER_PLATFORM}) =="
+          find "$bundle_dir" -type f | sort
+          assert_one() {
+            local hits
+            hits="$(find "$1" -maxdepth 1 -type f -name "$2" 2>/dev/null | wc -l | tr -d ' ')"
+            if [ "$hits" -lt 1 ]; then
+              echo "ARTIFACT_ASSERT_FAIL: expected >=1 of '$2' under $1 (${3}); found ${hits}" >&2
+              exit 1
+            fi
+          }
+          case "$UPDATER_PLATFORM" in
+            darwin-aarch64)
+              assert_one "$bundle_dir/macos" '*.app.tar.gz' 'macOS updater artifact'
+              assert_one "$bundle_dir/macos" '*.app.tar.gz.sig' 'macOS updater minisign signature'
+              assert_one "$bundle_dir/dmg" '*.dmg' 'macOS dmg'
+              ;;
+            linux-x86_64)
+              assert_one "$bundle_dir/appimage" '*.AppImage' 'Linux updater artifact'
+              assert_one "$bundle_dir/appimage" '*.AppImage.sig' 'Linux updater minisign signature'
+              assert_one "$bundle_dir/deb" '*.deb' 'Linux deb'
+              ;;
+            windows-x86_64)
+              assert_one "$bundle_dir/nsis" '*-setup.exe' 'Windows updater artifact (NSIS installer)'
+              assert_one "$bundle_dir/nsis" '*-setup.exe.sig' 'Windows updater minisign signature'
+              ;;
+            *) echo "ARTIFACT_ASSERT_FAIL: unknown updater platform ${UPDATER_PLATFORM}" >&2; exit 1 ;;
+          esac
+          echo "ARTIFACT_ASSERT_OK: ${UPDATER_PLATFORM} installer + signed updater artifact present."
+
+      - name: Upload build artifacts (draft-release inputs)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-11-29 via `gh api repos/actions/upload-artifact/commits/v7`
+        with:
+          name: oss-${{ matrix.updater_platform }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/macos/*.app.tar.gz
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/macos/*.app.tar.gz.sig
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/nsis/*.exe.sig
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/appimage/*.AppImage
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/appimage/*.AppImage.sig
+            desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/deb/*.deb
+
+  # ------------------------------------------------------------- publish ----
+  # Tag runs only (dispatch dry runs stop after build). Draft-first: the human
+  # flip from draft to visible is the actual publish act — until then the updater
+  # channel serves the PREVIOUS published release's latest.json.
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # gh release create with GITHUB_TOKEN
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, verified 2026-11-29 via `gh api repos/actions/checkout/commits/v7`
+        with:
+          persist-credentials: false
+
+      - name: Setup Node (pinned via desktop/.nvmrc)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7, verified 2026-11-29 via `gh api repos/actions/setup-node/commits/v7`
+        with:
+          node-version-file: desktop/.nvmrc
+
+      - name: Download all leg artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, verified 2026-11-29 via `gh api repos/actions/download-artifact/commits/v8`
+        with:
+          pattern: oss-*
+          merge-multiple: true
+          path: dist
+
+      - name: Compose SHA256SUMS + latest.json (assert all expected classes present, loudly)
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== dist contents =="
+          find dist -type f | sort
+          req() {
+            if [ -z "$(find dist -maxdepth 1 -type f -name "$1" -print -quit)" ]; then
+              echo "PUBLISH_FAIL: no file matching '$1' in dist/" >&2
+              exit 1
+            fi
+          }
+          req '*.dmg'
+          req '*.app.tar.gz'
+          req '*.app.tar.gz.sig'
+          req '*.deb'
+          req '*.AppImage'
+          req '*.AppImage.sig'
+          req '*-setup.exe'
+          req '*-setup.exe.sig'
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const die = (m) => { console.error('LATEST_MANIFEST_FAIL: ' + m); process.exit(1); };
+          const tag = process.env.GITHUB_REF_NAME || '';
+          const m = /^v(2\.1\.\d+)-(.+)$/.exec(tag);
+          if (!m) die(`tag "${tag}" does not match the release-train form v2.1.<n>-<suffix>`);
+          const version = m[1]; // updater compares against the carrier version, not the tag suffix
+          const dist = 'dist';
+          const base = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/releases/download/${tag}`;
+          const pick = (re, what) => {
+            const hits = fs.readdirSync(dist).filter((f) => re.test(f));
+            if (hits.length !== 1) die(`expected exactly one ${what} in dist/, got ${JSON.stringify(hits)}`);
+            return hits[0];
+          };
+          const sig = (f) => {
+            const s = fs.readFileSync(path.join(dist, f + '.sig'), 'utf8').trim();
+            if (!s) die(`${f}.sig is empty`);
+            return s;
+          };
+          const appTar = pick(/\.app\.tar\.gz$/, 'macOS updater artifact');
+          const appImage = pick(/\.AppImage$/, 'Linux updater artifact');
+          const setupExe = pick(/-setup\.exe$/, 'Windows updater artifact');
+          const manifest = {
+            version,
+            notes: `DevAnyWhere Desktop ${version} (${tag})`,
+            pub_date: new Date().toISOString(),
+            platforms: {
+              // Keys MUST be the tauri v2 updater lookup keys `{os}-{arch}`
+              // (plugins-workspace plugins/updater updater_arch(): darwin→aarch64,
+              // linux/windows→x86_64; the client probes `-nsis`/`-appimage`
+              // suffixed forms first, then the bare key below).
+              'darwin-aarch64': { signature: sig(appTar), url: `${base}/${encodeURI(appTar)}` },
+              'linux-x86_64': { signature: sig(appImage), url: `${base}/${encodeURI(appImage)}` },
+              'windows-x86_64': { signature: sig(setupExe), url: `${base}/${encodeURI(setupExe)}` },
+            },
+          };
+          fs.writeFileSync(path.join(dist, 'latest.json'), JSON.stringify(manifest, null, 2) + '\n');
+          console.log('LATEST_MANIFEST_OK:\n' + fs.readFileSync(path.join(dist, 'latest.json'), 'utf8'));
+          EOF
+          cd dist
+          : > SHA256SUMS
+          find . -type f ! -name 'SHA256SUMS' -print0 | sort -z | while IFS= read -r -d '' f; do
+            sha256sum "${f#./}"
+          done >> SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          echo "== SHA256SUMS =="
+          cat SHA256SUMS
+
+      - name: Create draft release (human flips visibility to actually publish)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$TAG_NAME"
+          VERSION="${TAG#v}"; VERSION="${VERSION%%-*}"
+          notes="Draft build of DevAnyWhere Desktop ${VERSION} (${TAG}), produced by the oss-release workflow (GitHub-hosted CI).
+
+          Publishing discipline: this release is created as a DRAFT. Making it visible is a human decision — the desktop updater channel (releases/latest/download/latest.json) only serves published releases, so flipping visibility is what ships the update.
+
+          Verify your download against SHA256SUMS — see docs/oss-install-and-update.md. OSS-channel builds carry no OS-level code-signing identity (BOUNDARY.md §4); the updater artifacts are signed with the OSS channel's own key."
+          gh release create "$TAG" \
+            --verify-tag \
+            --draft \
+            --title "DevAnyWhere Desktop ${VERSION} (${TAG})" \
+            --notes "$notes" \
+            dist/*
+          echo "DRAFT_RELEASE_OK: ${TAG} created as draft with all artifacts."

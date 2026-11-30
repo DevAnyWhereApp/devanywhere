@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+  <!--
+    配对二维码页（DevAnyWhere Desktop，X1b-2）。三态自管：
+    ① 有效票 → 渲染二维码 + 有效期倒计时；
+    ② 票缺失/过期/坏 → 自动经 request_pairing_ticket 取新票再渲染；
+    ③ 引擎未就绪 → 人话页 + 重试。
+    票据 URL 逐字渲染，不拼主机名（与免密票据同一纪律）。零依赖单文件 + vendored MIT qrcode.js。
+  -->
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DevAnyWhere Desktop 配对手机</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1c1c1e;
+        --muted: #6b6b70;
+        --bg: #f6f6f8;
+        --card: #ffffff;
+        --accent: #1f6feb;
+        --bad: #b3261e;
+        --line: #e2e2e6;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #f2f2f4;
+          --muted: #9a9aa0;
+          --bg: #17171a;
+          --card: #202024;
+          --bad: #ff6b61;
+          --line: #33333a;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.55 -apple-system, "PingFang SC", "Segoe UI", system-ui, sans-serif;
+        display: grid;
+        place-items: center;
+        min-height: 100vh;
+      }
+      main { width: min(360px, 88vw); text-align: center; }
+      h1 { font-size: 18px; margin: 0 0 4px; }
+      .sub { color: var(--muted); margin: 0 0 18px; font-size: 13px; }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 18px;
+      }
+      #qr { display: grid; place-items: center; min-height: 232px; }
+      #qr img { width: 232px; height: 232px; image-rendering: pixelated; }
+      .expiry { color: var(--muted); font-size: 12.5px; margin-top: 12px; }
+      .error { color: var(--bad); white-space: pre-wrap; margin-top: 12px; }
+      button {
+        font: inherit;
+        margin-top: 12px;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--accent);
+        cursor: pointer;
+      }
+      .hint { color: var(--muted); font-size: 12.5px; margin-top: 16px; }
+      .note { color: var(--muted); font-size: 12.5px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>配对手机</h1>
+      <p class="sub">用手机扫描这个二维码，即可连上这台电脑</p>
+      <div class="card">
+        <div id="qr">…</div>
+        <p id="expiry" class="expiry"></p>
+        <p id="adopted" class="note" hidden></p>
+        <p id="error" class="error"></p>
+        <button id="retry" type="button" hidden>重试</button>
+      </div>
+      <p class="hint">二维码是一次性票据，24 小时内有效；过期会自动换新。</p>
+    </main>
+
+    <script src="vendor/qrcode.js"></script>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+      let countdown = null;
+
+      function showError(text, { retry = true } = {}) {
+        $("qr").textContent = "";
+        $("expiry").textContent = "";
+        $("error").textContent = text;
+        $("retry").hidden = !retry;
+      }
+
+      function renderQr(url, expiresAt) {
+        $("error").textContent = "";
+        $("retry").hidden = true;
+        const qr = qrcode(0, "M");
+        qr.addData(url);
+        qr.make();
+        $("qr").innerHTML = "";
+        const img = document.createElement("img");
+        img.alt = "配对二维码";
+        img.src = qr.createDataURL(4, 8);
+        $("qr").appendChild(img);
+
+        const end = new Date(expiresAt).getTime();
+        const tick = () => {
+          const left = Math.max(0, Math.floor((end - Date.now()) / 1000));
+          const mm = String(Math.floor(left / 60)).padStart(2, "0");
+          const ss = String(left % 60).padStart(2, "0");
+          $("expiry").textContent = left > 0 ? `本票 ${mm}:${ss} 后过期` : "票据已过期，正在换新…";
+          if (left <= 0) {
+            clearInterval(countdown);
+            boot();
+          }
+        };
+        clearInterval(countdown);
+        tick();
+        countdown = setInterval(tick, 1000);
+      }
+
+      function isValid(facts) {
+        if (!facts || !facts.url || !facts.expiresAt) return false;
+        const end = new Date(facts.expiresAt).getTime();
+        return Number.isFinite(end) && end - Date.now() > 10_000;
+      }
+
+      async function boot() {
+        if (!window.__TAURI__) {
+          showError("本页由宿主加载时才可用。", { retry: false });
+          return;
+        }
+        try {
+          const status = await invoke("host_pairing_status");
+          // 认养态（终审 I3）：CLI 装态被宿主认养时如实标注——「由命令行安装托管」，
+          // 宿主不监管其生命周期；升级/启停请走 CLI。
+          if (status && status.adopted === true) {
+            $("adopted").hidden = false;
+            $("adopted").textContent =
+              "引擎由命令行安装托管" + (status.engineVersion ? `（v${status.engineVersion}）` : "") + "：升级与启停请用 devanywhere 命令行";
+          } else {
+            $("adopted").hidden = true;
+          }
+          if (status && status.engine === "not-ready") {
+            showError("引擎未启动。\n请先从状态页启动引擎组件，或确认 devanywhere 命令行实例在运行。");
+            return;
+          }
+          if (isValid(status)) {
+            renderQr(status.url, status.expiresAt);
+            return;
+          }
+          // 票缺失/过期/坏 → 取新票
+          const fresh = await invoke("request_pairing_ticket");
+          if (isValid(fresh)) {
+            renderQr(fresh.url, fresh.expiresAt);
+            return;
+          }
+          showError("取到的票据形态异常，请重试。");
+        } catch (error) {
+          showError(String(error));
+        }
+      }
+
+      $("retry").addEventListener("click", () => {
+        $("error").textContent = "";
+        boot();
+      });
+
+      boot();
+    </script>
+  </body>
+</html>

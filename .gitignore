@@ -1,0 +1,20 @@
+# --- Node ---
+node_modules/
+npm-debug.log*
+
+# --- Rust / Tauri build artifacts ---
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/*.schema.json.tmp
+
+# --- Local runtime & staging areas (host manager / release tooling) ---
+# desktop/runtime/ contents are ignored by desktop/.gitignore (its README placeholder stays tracked)
+desktop/release/
+desktop/runtime-cache/
+release/
+
+# --- OS noise ---
+.DS_Store
+Thumbs.db
+
+# --- Local agent workspaces (never committed) ---
+.superpowers/

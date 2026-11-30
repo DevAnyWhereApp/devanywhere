@@ -1,0 +1,16 @@
+# 嵌套独立仓（耦合不进版本控制）
+cores/
+# worktree 车间
+.worktrees/
+# runtime 拉取物（~120MB/平台，由发布 CI 从 nodejs.org 复现+校验，不入版本控制）
+runtime/*
+!runtime/README.md
+runtime-cache/
+# release 构建落点（锚定 desktop/release/——发布脚本随发布工程面，不是产物）
+/release/
+# 密钥后缀永不入库
+*.key
+*.pem
+*.p12
+# Rust 构建输出（曾被横扫入库的教训）
+target/

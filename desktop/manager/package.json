@@ -1,0 +1,17 @@
+{
+  "name": "devanywhere-desktop-manager",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Node-side lifecycle manager for the DevAnyWhere desktop host: component download, verification, in-process extraction, installation and supervision. The Rust shell executes this as its only interface to the Node side.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\"",
+    "typecheck": "node --check src/index.js && node --check src/install.js && node --check src/lifecycle.js && node --check src/ensure.js"
+  },
+  "devDependencies": {
+    "selfsigned": "^5.5.0"
+  }
+}

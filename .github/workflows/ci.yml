@@ -1,0 +1,115 @@
+# ci — public PR gate: manager/cli tests, config hygiene, cargo check.
+#
+# Zero-secrets by construction: nothing here references a repository secret;
+# every job runs on GitHub-hosted runners and checks out with
+# persist-credentials: false, so fork PRs can reach no credential material at
+# all. Content-hygiene law (BOUNDARY.md §5) is enforced by
+# desktop/check-config.mjs in checks-node.
+#
+# Toolchain pinning notes:
+#   - Node: actions/setup-node reads desktop/.nvmrc — the same single source the
+#     release chain uses (it matches runtime-profile.json targetRuntime).
+#   - Rust: 1.97, the floor desktop/src-tauri/Cargo.toml documents for the
+#     committed Cargo.lock ("move the two together" — this file is that carrier).
+#   - Linux cargo check needs the Tauri v2 system libraries (webkit2gtk et al.);
+#     package names below are the official Tauri v2 guide's list.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: devanywhere-ci
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks-node:
+    name: node tests + config gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, verified 2026-11-29 via `gh api repos/actions/checkout/commits/v7`
+        with:
+          persist-credentials: false
+
+      - name: Setup Node (pinned via desktop/.nvmrc — same source as the release chain)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7, verified 2026-11-29 via `gh api repos/actions/setup-node/commits/v7`
+        with:
+          node-version-file: desktop/.nvmrc
+
+      - name: Manager tests (lockfile present -> npm ci semantics)
+        shell: bash
+        run: |
+          npm --prefix desktop/manager ci
+          npm --prefix desktop/manager test
+
+      - name: CLI tests
+        shell: bash
+        run: npm --prefix cli test
+
+      - name: CLI pack whitelist spot-check (test/ must stay out of the published tarball)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # npm pack ignores --prefix (it packs from cwd), hence the subshell cd.
+          pack_out="$(cd cli && npm pack --dry-run 2>&1)"
+          printf '%s\n' "$pack_out"
+          if printf '%s\n' "$pack_out" | grep -Eq '[[:space:]]test/'; then
+            echo "CLI_PACK_FAIL: test/ content reached the pack whitelist (cli/package.json 'files')" >&2
+            exit 1
+          fi
+          echo "CLI_PACK_OK: no test/ content in the tarball whitelist."
+
+      - name: Desktop config hygiene gate (placeholder updater face + scrub scan)
+        shell: bash
+        run: node desktop/check-config.mjs
+
+  cargo-check:
+    name: cargo check (rust 1.97, Cargo.toml rust-version floor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, verified 2026-11-29 via `gh api repos/actions/checkout/commits/v7`
+        with:
+          persist-credentials: false
+
+      - name: Tauri v2 Linux system dependencies (official Tauri v2 guide package list)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Rust toolchain (1.97 — matches desktop/src-tauri/Cargo.toml rust-version floor)
+        shell: bash
+        run: |
+          rustup toolchain install 1.97 --profile minimal
+          rustup default 1.97
+          rustc --version
+
+      - name: Rust cache (public-repo hosted cache is legitimate here)
+        uses: SWatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, verified 2026-11-29 via `gh api repos/SWatinem/rust-cache/commits/v2`
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: cargo check
+        working-directory: desktop/src-tauri
+        shell: bash
+        run: cargo check

@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "comment": "The host is an operating system: `components` is the list of programs it installs and supervises. Each entry owns its manifest, entry point, port and installed versions; `default: true` marks the one that keeps the paths this host used before components had names (its component home holds the user's login database, so renaming it would log everyone out to buy nothing). Fields outside the list — targetRuntime, platforms, componentHomeEnv — are shared by every component.",
+  "components": [
+    {
+      "name": "workbench",
+      "default": true,
+      "entry": "dist-server/server/index.js",
+      "manifestUrl": "",
+      "preferredPort": 19527,
+      "keepVersions": 3
+    },
+    {
+      "name": "engine",
+      "entry": "dist/cli/bin.js",
+      "args": [
+        "start"
+      ],
+      "pinnedPorts": [
+        19727,
+        19728
+      ],
+      "manifestUrl": "",
+      "installModeEnv": "DEVANYWHERE_INSTALL_MODE",
+      "homeEnv": "P2P_NET_HOME",
+      "factsFile": "engine-facts.json",
+      "keepVersions": 3
+    }
+  ],
+  "targetRuntime": {
+    "version": "24.13.1",
+    "abi": 137
+  },
+  "platforms": [
+    "mac-arm64",
+    "mac-x64",
+    "win-x64",
+    "win-arm64",
+    "linux-x64",
+    "linux-arm64"
+  ],
+  "componentHomeEnv": "DEVANYWHERE_HOME"
+}

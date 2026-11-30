@@ -1,0 +1,81 @@
+[package]
+name = "devanywhere-desktop"
+version = "2.1.0"
+description = "DevAnyWhere Desktop — desktop host for the separately-versioned workbench component and the p2p-net engine"
+edition = "2021"
+# The floor the LOCKED tree actually builds with. Dependencies resolved by a
+# newer toolchain drifted past 1.85 (icu_*/darling require 1.88, measured by the
+# first matrix run), so the honest floor is the toolchain that generates
+# Cargo.lock — pinned to the same version in platform-matrix.yml. Move the two
+# together, or --locked fails on CI while working locally.
+rust-version = "1.97"
+publish = false
+
+[lib]
+name = "devanywhere_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+# The update channel's one load-bearing assumption is that a signature made by
+# `cargo tauri signer sign` is accepted by the crate the plugin verifies with.
+# `tests/updater_signature.rs` pins that against the real key's output, using the
+# same verifier version the plugin resolves (tauri-plugin-updater 2.11 depends on
+# minisign-verify 0.2). Test-only: the app itself never verifies anything but
+# through the plugin.
+[dev-dependencies]
+base64 = "0.23"
+minisign-verify = "0.2"
+serde_json = "1"
+
+[dependencies]
+# tray-icon = the menu-bar residency this host exists for. The tray artwork is
+# compiled to raw pixels at build time by `include_image!` (icons/32x32.png), so
+# no image is decoded at runtime.
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+# The host updates itself the way it installs the component: download → check a
+# signature → install. The plugin owns the manifest fetch, the minisign check and
+# the per-platform install (macOS: replace the .app; Linux: swap the AppImage;
+# Windows: hand the NSIS installer `/P /UPDATE /R`). Nothing here re-implements it.
+#
+# There is deliberately no `tauri-plugin-process`: that plugin's only surface is
+# the `exit`/`restart` JS commands, and the relaunch this host needs is
+# `AppHandle::request_restart()` — which is exactly what the plugin's `restart`
+# command calls (plugins/process/src/commands.rs). A dependency with no call site
+# would be a permission grant with no reader.
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Loopback HTTP probe only. default-features = false drops the TLS provider:
+# the host never speaks to anything but 127.0.0.1, so shipping a TLS stack
+# would be attack surface with no caller. `json` parses /health replies.
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+# macOS 13+ launch-at-login. SMAppService is the supported replacement for
+# writing plists into ~/Library/LaunchAgents, and it is the only way to appear
+# in System Settings → General → Login Items.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "alloc",
+  "NSObject",
+  "NSProcessInfo",
+] }
+objc2-service-management = { version = "0.3", features = ["SMAppService"] }
+
+# Windows launch-at-login. The registry is written through an API, never by
+# shelling out to `reg.exe`: an installed host must not depend on a command.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

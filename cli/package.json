@@ -1,0 +1,22 @@
+{
+  "name": "@devanywhere/cli",
+  "version": "0.3.12",
+  "description": "DevAnyWhere 终端装机 CLI——在手机上访问你家里/办公区的 Web 服务",
+  "type": "module",
+  "bin": {
+    "devanywhere": "bin/devanywhere.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "assets",
+    "vendor"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

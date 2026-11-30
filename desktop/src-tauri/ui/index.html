@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+  <!--
+    宿主自有启动器/状态页（DevAnyWhere Desktop）。组件启动期间主窗显示本页；
+    组件不应答时用户看到的也是本页——所以错误必须直陈可行动的那一条
+    （Fact::last_error），不许空白页。组件就绪后由导航替换本文档。
+    信息架构继承 v3（事实直陈、错误可行动），代码重写；零依赖单文件。
+  -->
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DevAnyWhere Desktop</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1c1c1e;
+        --muted: #6b6b70;
+        --bg: #f6f6f8;
+        --card: #ffffff;
+        --ok: #1a7f37;
+        --bad: #b3261e;
+        --line: #e2e2e6;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #f2f2f4;
+          --muted: #9a9aa0;
+          --bg: #17171a;
+          --card: #202024;
+          --ok: #4ade80;
+          --bad: #ff6b61;
+          --line: #33333a;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.55 -apple-system, "PingFang SC", "Segoe UI", system-ui, sans-serif;
+        display: grid;
+        place-items: center;
+        min-height: 100vh;
+      }
+      main { width: min(560px, 88vw); }
+      h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: 0.2px; }
+      .sub { color: var(--muted); margin: 0 0 24px; }
+      .state { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-weight: 600; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+      .dot.ok { background: var(--ok); }
+      .dot.bad { background: var(--bad); }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 14px 16px;
+      }
+      dl { display: grid; grid-template-columns: 6.5em 1fr; gap: 6px 12px; margin: 0; }
+      dt { color: var(--muted); }
+      dd { margin: 0; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+      .error { margin-top: 16px; color: var(--bad); white-space: pre-wrap; }
+      footer { margin-top: 22px; color: var(--muted); font-size: 12.5px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>DevAnyWhere Desktop</h1>
+      <p class="sub">宿主正在托管工作台组件</p>
+      <div class="state"><span id="dot" class="dot"></span><span id="state">正在启动…</span></div>
+      <div class="card">
+        <dl>
+          <dt>组件地址</dt><dd id="url">—</dd>
+          <dt>健康检查</dt><dd id="health">—</dd>
+          <dt>免密登录</dt><dd id="auto-login">—</dd>
+          <dt>数据目录</dt><dd id="data">—</dd>
+          <dt>组件配置</dt><dd id="home">—</dd>
+          <dt>版本</dt><dd id="version">—</dd>
+          <dt>开机自启</dt><dd id="autostart">—</dd>
+        </dl>
+      </div>
+      <p id="error" class="error"></p>
+      <footer>宿主常驻菜单栏：左键点图标打开工作台，右键打开菜单。</footer>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+
+      function render(status) {
+        const healthy = Boolean(status.healthy);
+        $("dot").className = "dot " + (healthy ? "ok" : status.last_error ? "bad" : "");
+        $("state").textContent = healthy
+          ? "工作台运行中"
+          : status.last_error
+            ? "工作台未就绪"
+            : "正在启动组件…";
+        $("url").textContent = status.workbench_url || "—";
+        $("health").textContent = status.health_detail || "—";
+        // 免密登录是「浏览器持有的会话」的事实，不是「组件活着」的事实：
+        // 打开了却没登录的工作台依然健康，但值得说出来——否则用户面对
+        // 一个无法解释的登录页（真实事故复盘的教训，见 docs/env-contract.md）。
+        $("auto-login").textContent = status.auto_login_detail || "——";
+        $("data").textContent = status.data_dir || "—";
+        $("home").textContent = status.component_home || "—";
+        $("version").textContent = "宿主 " + status.app_version;
+        $("autostart").textContent = status.autostart_detail || "—";
+        $("error").textContent = status.last_error || "";
+      }
+
+      async function boot() {
+        if (!window.__TAURI__) {
+          $("state").textContent = "未连接宿主";
+          $("error").textContent = "本页由宿主加载时才可用。";
+          return;
+        }
+        await window.__TAURI__.event.listen("host://status", (event) => render(event.payload));
+        render(await window.__TAURI__.core.invoke("host_status"));
+      }
+
+      boot().catch((error) => {
+        $("state").textContent = "无法读取宿主状态";
+        $("error").textContent = String(error);
+      });
+    </script>
+  </body>
+</html>

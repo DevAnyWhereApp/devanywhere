@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+  <!--
+    宿主自有设置面板（DevAnyWhere Desktop）：出问题时要查的事实 + 宿主唯一拥有
+    的那一项设置（登录自启）。自启汇报系统的实际状态而不是复述勾选——未签名
+    构建在 macOS 注册不上登录项，这个差别必须说破。
+    信息架构继承 v3 五区（自启/组件/宿主/宿主更新/组件更新），代码重写；
+    零依赖单文件。
+  -->
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DevAnyWhere Desktop 设置</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1c1c1e;
+        --muted: #6b6b70;
+        --bg: #f6f6f8;
+        --card: #ffffff;
+        --accent: #1f6feb;
+        --bad: #b3261e;
+        --ok: #1a7f37;
+        --line: #e2e2e6;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #f2f2f4;
+          --muted: #9a9aa0;
+          --bg: #17171a;
+          --card: #202024;
+          --bad: #ff6b61;
+          --ok: #4ade80;
+          --line: #33333a;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 22px;
+        background: var(--bg);
+        color: var(--fg);
+        font: 13.5px/1.55 -apple-system, "PingFang SC", "Segoe UI", system-ui, sans-serif;
+      }
+      h1 { font-size: 17px; margin: 0 0 16px; }
+      section {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 14px;
+      }
+      h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin: 0 0 10px; }
+      label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+      input[type="checkbox"] { width: 16px; height: 16px; }
+      .note { color: var(--muted); margin: 6px 0 0; }
+      .note b { color: var(--fg); font-weight: 600; }
+      dl { display: grid; grid-template-columns: 7em 1fr; gap: 5px 12px; margin: 0; }
+      dt { color: var(--muted); }
+      dd { margin: 0; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+      /* A path plus the button that opens it: the path may wrap, the button may not. */
+      dd.with-button { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+      dd.with-button code { word-break: break-all; }
+      button {
+        font: inherit;
+        padding: 5px 11px;
+        border-radius: 7px;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--accent);
+        cursor: pointer;
+      }
+      .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      .ok { color: var(--ok); }
+      .bad { color: var(--bad); white-space: pre-wrap; }
+      #error:empty { display: none; }
+    </style>
+  </head>
+  <body>
+    <h1>DevAnyWhere Desktop 设置</h1>
+
+    <section>
+      <h2>开机自启</h2>
+      <div class="row">
+        <label><input id="autostart" type="checkbox" /> 登录时自动启动宿主</label>
+        <button id="reveal" type="button">打开数据目录</button>
+      </div>
+      <p class="note">系统当前状态：<b id="autostart-detail">—</b></p>
+      <p class="note" id="autostart-drift" hidden>
+        注意：设置里已勾选，但系统尚未真正登记这份自启 —— 上面一行是系统的实际状态。
+      </p>
+      <p id="approval" class="note" hidden>
+        系统要求你先在「系统设置 → 通用 → 登录项」中允许 DevAnyWhere Desktop，注册才会生效。
+      </p>
+    </section>
+
+    <section>
+      <h2>组件</h2>
+      <dl>
+        <dt>状态</dt><dd id="health-state">—</dd>
+        <dt>地址</dt><dd id="url">—</dd>
+        <dt>健康检查</dt><dd id="health">—</dd>
+        <dt>免密登录</dt><dd id="auto-login">—</dd>
+      </dl>
+      <!--
+        组件自己的话留在这里。它在 2026-11-04 之前住在「开机自启」卡片里，
+        于是每一次重启都看起来像自启失败 —— 而它讲的其实是组件启动那几十秒。
+        文案由 component_phase 决定：启动中/恢复中不是缺陷，只有越过启动预算
+        仍不应答才升级成红色错误。
+      -->
+      <p id="error" class="bad"></p>
+      <p id="status-note" class="note" hidden></p>
+    </section>
+
+    <section>
+      <h2>宿主</h2>
+      <dl>
+        <dt>版本</dt><dd id="version">—</dd>
+        <dt>数据目录</dt><dd id="data">—</dd>
+        <dt>组件配置</dt><dd id="home">—</dd>
+        <dt>运行时</dt><dd id="node">—</dd>
+        <dt>管理器</dt><dd id="manager">—</dd>
+        <dt>日志</dt>
+        <dd class="with-button">
+          <code id="log-dir">—</code>
+          <button id="reveal-log" type="button">打开日志目录</button>
+        </dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>宿主更新</h2>
+      <div class="row">
+        <span id="update-state">尚未检查</span>
+        <button id="update-check" type="button">检查更新</button>
+      </div>
+      <p class="note">当前版本：<b id="update-current-version">—</b></p>
+      <p class="note" id="update-notes" hidden></p>
+      <div class="row" id="update-install-row" hidden>
+        <span class="note">安装会替换当前宿主并重启它。组件与数据不受影响。</span>
+        <button id="update-install" type="button">安装并重启</button>
+      </div>
+      <p class="note">更新源：<b id="update-endpoint">—</b></p>
+      <p id="update-error" class="bad"></p>
+    </section>
+
+    <section>
+      <h2>组件更新</h2>
+      <div class="row">
+        <span id="component-state">尚未检查</span>
+        <button id="component-check" type="button">检查更新</button>
+      </div>
+      <p class="note">组件与宿主各走一条通道、各有自己的版本号；这里只管组件。</p>
+      <div class="row" id="component-update-row" hidden>
+        <span class="note">安装会重启组件本身；宿主继续运行，数据不受影响。</span>
+        <button id="component-update" type="button">更新组件</button>
+      </div>
+      <p id="component-error" class="bad"></p>
+    </section>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+
+      function render(status) {
+        $("autostart").checked = Boolean(status.autostart_enabled);
+        $("autostart-detail").textContent = status.autostart_detail || "—";
+        // 意图与现实是两个事实：存下的「是」被系统拒绝时，不许读成「会自启」。
+        $("autostart-drift").hidden = !(
+          status.autostart_enabled &&
+          !status.autostart_registered &&
+          !status.autostart_needs_approval
+        );
+        $("approval").hidden = !status.autostart_needs_approval;
+        renderComponent(status);
+        $("version").textContent = "宿主 " + status.app_version;
+        $("data").textContent = status.data_dir || "—";
+        $("home").textContent = status.component_home || "—";
+        $("node").textContent = status.node_binary || "—";
+        $("manager").textContent = status.manager_entry || "—";
+        $("log-dir").textContent = status.log_dir || "（未建立）";
+      }
+
+      // 组件那四行各说各的实话：
+      //   状态 —— component_phase 的四态（宿主算好，页面不重算）；
+      //   健康检查 —— 最近一次「成功」应答的内容 + 它发生的时刻，
+      //               绝不把一个旧快照冒充成此刻的状态；
+      //   红字 —— 只有 last_error（越过启动预算仍不应答）才上屏；
+      //   灰字 —— status_note（启动中 / 恢复中）说明为什么还没有结果。
+      const PHASE_LABELS = {
+        starting: "启动中…",
+        recovering: "恢复中…",
+        down: "未就绪",
+        up: "运行中",
+      };
+
+      function renderComponent(status) {
+        const phase = status.component_phase || (status.healthy ? "up" : "down");
+        $("health-state").textContent = PHASE_LABELS[phase] || phase;
+        $("health-state").className = phase === "up" ? "ok" : "";
+
+        $("url").textContent = status.workbench_url || "—";
+
+        const okAt = status.health_ok_at_ms ? new Date(status.health_ok_at_ms) : null;
+        if (okAt) {
+          const stamp = okAt.toLocaleTimeString();
+          $("health").textContent = `${status.health_detail || "—"}（上次应答 ${stamp}）`;
+        } else {
+          $("health").textContent = status.health_detail || "—";
+        }
+
+        $("auto-login").textContent = status.auto_login_detail || "——";
+
+        $("error").textContent = status.last_error || "";
+        const note = status.status_note || "";
+        $("status-note").textContent = note;
+        $("status-note").hidden = !note;
+      }
+
+      async function refresh() {
+        if (!window.__TAURI__) return;
+        render(await invoke("host_status"));
+        renderUpdate(await invoke("update_status"));
+      }
+
+      // 更新通道报一个相位与该相位的事实；这里不判断「有没有更新」，只复述宿主。
+      // 吃两种形状：完整通道（来自命令）与裸状态（来自事件流）。
+      function renderUpdate(payload) {
+        const status = payload.status || payload;
+        if (payload.current_version) $("update-current-version").textContent = payload.current_version;
+        if (payload.endpoint !== undefined) {
+          $("update-endpoint").textContent = payload.endpoint || "本构建未配置更新通道";
+        }
+        $("update-notes").hidden = true;
+        $("update-error").textContent = "";
+
+        const busy = status.phase === "checking" || status.phase === "downloading" ||
+          status.phase === "installing" || status.phase === "restarting";
+        $("update-check").disabled = busy;
+        $("update-install-row").hidden = true;
+
+        switch (status.phase) {
+          case "checking":
+            $("update-state").textContent = "正在检查…";
+            break;
+          case "up_to_date":
+            $("update-state").textContent = "已是最新版本";
+            break;
+          case "available":
+            $("update-state").textContent = "有版本 " + status.version;
+            if (status.notes) {
+              $("update-notes").textContent = status.notes;
+              $("update-notes").hidden = false;
+            }
+            $("update-install-row").hidden = false;
+            break;
+          case "downloading": {
+            const done = status.downloaded || 0;
+            const total = status.total;
+            const percent = total ? Math.floor((done / total) * 100) + "%" : "";
+            $("update-state").textContent =
+              "正在下载 " + status.version + " " + percent +
+              "（" + mb(done) + (total ? " / " + mb(total) : "") + " MB）";
+            break;
+          }
+          case "installing":
+            $("update-state").textContent = "正在安装 " + status.version + "…";
+            break;
+          case "restarting":
+            $("update-state").textContent = "已安装 " + status.version + "，正在重启…";
+            break;
+          case "failed":
+            $("update-state").textContent = "检查或安装未完成";
+            $("update-error").textContent = status.message || "";
+            break;
+          default:
+            $("update-state").textContent = "尚未检查";
+        }
+      }
+
+      const mb = (bytes) => (bytes / (1024 * 1024)).toFixed(1);
+
+      $("update-check").addEventListener("click", async () => {
+        $("update-error").textContent = "";
+        try {
+          renderUpdate(await invoke("check_for_update"));
+        } catch (error) {
+          $("update-error").textContent = String(error);
+        }
+      });
+
+      $("update-install").addEventListener("click", async () => {
+        $("update-error").textContent = "";
+        try {
+          // macOS/Linux 上这条命令会重启宿主，回复通常来不及渲染——
+          // 用户看到的是事件流。
+          renderUpdate(await invoke("install_update"));
+        } catch (error) {
+          $("update-error").textContent = String(error);
+        }
+      });
+
+      // 组件通道三态全部渲染。unknown 是值得说破的那个：manager 读不到清单，
+      // 就没有人知道有没有更新的组件——此处显示「已是最新」是宿主从未验证过的宣称。
+      function renderComponentCheck(fact) {
+        const state = $("component-state");
+        $("component-update-row").hidden = true;
+        if (fact.outcome === "available") {
+          state.textContent = "有版本 " + fact.availableVersion + "（当前 " + (fact.currentVersion || "未安装") + "）";
+          $("component-update-row").hidden = fact.alreadyInstalled === true;
+        } else if (fact.outcome === "up-to-date") {
+          state.textContent = "已是最新版本（" + (fact.currentVersion || fact.availableVersion) + "）";
+        } else if (fact.outcome === "unknown") {
+          state.textContent = "无法确认（见下方原因）";
+          $("component-error").textContent = fact.reason?.message || "";
+        } else {
+          state.textContent = "尚未检查";
+        }
+      }
+
+      $("component-check").addEventListener("click", async () => {
+        $("component-error").textContent = "";
+        $("component-state").textContent = "正在检查…";
+        try {
+          renderComponentCheck(await invoke("check_component_update"));
+        } catch (error) {
+          $("component-error").textContent = String(error);
+          $("component-state").textContent = "检查未完成";
+        }
+      });
+
+      $("component-update").addEventListener("click", async () => {
+        $("component-error").textContent = "";
+        $("component-state").textContent = "正在更新组件…";
+        try {
+          const fact = await invoke("update_component");
+          $("component-state").textContent = "组件已更新到 " + fact.version;
+          $("component-update-row").hidden = true;
+          await refresh();
+        } catch (error) {
+          $("component-error").textContent = String(error);
+          $("component-state").textContent = "更新未完成";
+        }
+      });
+
+      $("autostart").addEventListener("change", async (event) => {
+        const wanted = event.target.checked;
+        $("error").textContent = "";
+        try {
+          render(await invoke("set_autostart", { enabled: wanted }));
+        } catch (error) {
+          // 意图已存，即便系统拒绝了它；说清是哪一种。
+          $("error").textContent = String(error);
+          await refresh();
+        }
+      });
+
+      $("reveal-log").addEventListener("click", async () => {
+        try {
+          await invoke("open_log_dir");
+        } catch (error) {
+          $("error").textContent = String(error);
+        }
+      });
+
+      $("reveal").addEventListener("click", async () => {
+        try {
+          await invoke("open_data_dir");
+        } catch (error) {
+          $("error").textContent = String(error);
+        }
+      });
+
+      window.__TAURI__.event.listen("host://status", (event) => render(event.payload));
+      window.__TAURI__.event.listen("host://update", (event) => renderUpdate(event.payload));
+      refresh().catch((error) => { $("error").textContent = String(error); });
+    </script>
+  </body>
+</html>
