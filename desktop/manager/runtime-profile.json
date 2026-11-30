@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "comment": "The host is an operating system: `components` is the list of programs it installs and supervises. Each entry owns its manifest, entry point, port and installed versions; `default: true` marks the one that keeps the paths this host used before components had names (its component home holds the user's login database, so renaming it would log everyone out to buy nothing). Fields outside the list — targetRuntime, platforms, componentHomeEnv — are shared by every component.",
+  "comment": "The host is an operating system: `components` is the list of programs it installs and supervises. Each entry owns its manifest, entry point, port and installed versions; `default: true` marks the one that keeps the paths this host used before components had names (its component home holds the user's login database, so renaming it would log everyone out to buy nothing). Fields outside the list — targetRuntime, platforms, componentHomeEnv — are shared by every component. manifestUrl may be empty (OSS placeholder): no managed component channel in the open-source build; the update source is supplied by DVA_LATEST_MANIFEST_URL env injection or operator config.",
   "components": [
     {
       "name": "workbench",
