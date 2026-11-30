@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "comment": "The host is an operating system: `components` is the list of programs it installs and supervises. Each entry owns its manifest, entry point, port and installed versions; `default: true` marks the one that keeps the paths this host used before components had names (its component home holds the user's login database, so renaming it would log everyone out to buy nothing). Fields outside the list — targetRuntime, platforms, componentHomeEnv — are shared by every component. manifestUrl may be empty (OSS placeholder): no managed component channel in the open-source build; the update source is supplied by DVA_LATEST_MANIFEST_URL env injection or operator config.",
+  "comment": "The host is an operating system: `components` is the list of programs it installs and supervises. Each entry owns its manifest, entry point, port and installed versions; `default: true` marks the one that keeps the paths this host used before components had names (its component home holds the user's login database, so renaming it would log everyone out to buy nothing). Fields outside the list — targetRuntime, platforms, componentHomeEnv — are shared by every component. manifestUrl points at public component distribution endpoints — public product facts (like npm registry URLs), needed by self-hosted builds to self-update. Commercial/OSS build-time channel injection may override these for separate channels; credentials, internal bucket/topology names, and machine inventories never appear in source.",
   "components": [
     {
       "name": "workbench",
       "default": true,
       "entry": "dist-server/server/index.js",
-      "manifestUrl": "",
+      "manifestUrl": "https://devanywhere.pages.dev/download/desktop/components/manifest-beta.json",
       "preferredPort": 19527,
       "keepVersions": 3
     },
@@ -20,7 +20,7 @@
         19727,
         19728
       ],
-      "manifestUrl": "",
+      "manifestUrl": "https://devanywhere.pages.dev/download/desktop/components/engine/manifest.json",
       "installModeEnv": "DEVANYWHERE_INSTALL_MODE",
       "homeEnv": "P2P_NET_HOME",
       "factsFile": "engine-facts.json",

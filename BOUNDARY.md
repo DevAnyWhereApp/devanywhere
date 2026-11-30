@@ -33,17 +33,22 @@ of the open code.
 - **Managed account service operations** — the hosted deployment's billing
   integration, quota operations, and customer support (the billing *interfaces*
   the open code speaks are documented; the hosted implementation is not).
-- **The managed update channel** — the hosted/CDN update distribution used by
-  managed installs (see §3).
+- **The managed update channel** — the publishing operation and commercial
+  signing used for managed installs (see §3). The public distribution URLs
+  users download or self-update from are public product facts (like an npm
+  registry URL) and may appear in source; the channel's operation, credentials,
+  and internal topology remain closed.
 - **The managed relay fleet** — its topology, credentials, and operations.
 - **Franchise / white-label operations** — commercial licensing and tenant
   provisioning.
 - **Brand assets and trademark enforcement** — see [TRADEMARK.md](TRADEMARK.md).
 - **Commercial signing identities** — code-signing certificates and update-signing
   keys used for commercial builds never appear in open repositories.
-- **Operational secrets** — credentials, bucket names, production endpoints,
-  machine inventories. Open repositories carry placeholders and environment
-  variables, never values.
+- **Operational secrets** — credentials, internal bucket/topology names,
+  private production endpoints, machine inventories. Open repositories never
+  carry credentials or internal infrastructure facts. Public distribution
+  endpoints are product facts and may appear in source; build-time injection
+  may provide channel-specific values.
 
 **Why closed:** these exist only to operate *our* hosted service at scale. Openness
 there would not help you self-host (there is nothing to self-host — it is our
@@ -146,13 +151,16 @@ DevAnyWhere 采用 Supabase 模式：对**单租户自托管实例**有意义的
 
 - **托管账号服务运营**——托管部署的计费集成、配额运营、客户支持（开源代码
   对接的计费*接口*有文档；托管实现不公开）。
-- **托管更新通道**——托管安装所用的托管/CDN 更新分发（见 §3）。
+- **托管更新通道**——托管安装所用的发布运营与商业签名（见 §3）。用户下载或
+  自更新所用的公读分发 URL 是公开产品事实（性质等同 npm registry URL），可出现在
+  源码中；通道的运营、凭据与内部拓扑仍闭。
 - **托管 relay 机队**——拓扑、凭据、运营。
 - **Franchise / 白标运营**——商业授权与租户开通。
 - **品牌资产与商标执法**——见 [TRADEMARK.md](TRADEMARK.md)。
 - **商业签名身份**——商业构建的代码签名证书与更新签名私钥永不出现在开源仓。
-- **运营秘密**——凭据、桶名、生产端点、机器台账。开源仓只携带占位符与环境
-  变量，永不携带值。
+- **运营秘密**——凭据、内部桶名/拓扑、私有生产端点、机器台账。开源仓永不
+  携带凭据或内部基础设施事实。公读分发端点是产品事实，可出现在源码中；构建期
+  注入可提供通道专属值。
 
 **为什么闭：** 这些只为运营*我们的*托管服务而存在。开源它们无助于你自托管
 （没有可自托管之物——那是我们的运营，不是产品），却会把手中的托管业务拱手
